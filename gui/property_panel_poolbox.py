@@ -330,14 +330,11 @@ class _PoolBoxMixin:
     def _pool_restore_last_template_dir(self):
         """启动时：恢复上次使用的模板库目录 + 填充历史记录下拉/菜单
 
-        [Perf-Opt] 恢复目录后立即触发后台预热扫描（_WarmupScanWorker），
-        让磁盘缓存加载和增量扫描在用户操作 UI 的时间内并行完成。
-        磁盘缓存命中时预热 <1s 即结束；首次冷启动扫描时，用户在填写
-        文件名/上传草图的几分钟里扫描也能并行完成。
+        本地目录预热。共享目录在实际使用时由后台任务读取，避免和圆角裁剪并发扫描。
         """
         self._pool_refresh_template_history_ui()
         last_dir = self._app_settings.get_default_template_dir()
-        if last_dir and os.path.isdir(last_dir):
+        if last_dir:
             self._pool_set_template_dir_ui(last_dir)
             self._pool_on_template_dir_changed(last_dir, warmup=True)
 
@@ -380,7 +377,8 @@ class _PoolBoxMixin:
         填写其他参数的空闲时间。
         """
         text = (text or "").strip()
-        if not text or not os.path.isdir(text):
+        # 编辑 UNC 路径时也不在主线程探测共享目录。
+        if not text or os.path.normpath(text).startswith("\\\\") or not os.path.isdir(text):
             return
         abs_dir = os.path.abspath(text)
         dir_changed = (self._matcher.get_template_dir() != abs_dir)

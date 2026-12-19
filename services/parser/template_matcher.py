@@ -496,11 +496,7 @@ class TemplateMatcher:
             return False
         if self._dir_mtime <= 0:
             return False
-        try:
-            current_mtime = os.path.getmtime(self._template_dir)
-        except Exception as e:
-            logger.warning(f"获取模板目录 mtime 失败(quick_skip): {e}")
-            return False
+        current_mtime = os.path.getmtime(self._template_dir)
         if abs(current_mtime - self._dir_mtime) > 1e-6:
             return False
         now = time.time()
@@ -525,33 +521,11 @@ class TemplateMatcher:
             self._log("⚠️ 未设置模板库目录")
             return {}
 
-        # force=True：清空一切
-        if force:
-            self.force_rebuild = True
-            self._cache = {}
-            self._idx_pattern = {}
-            self._idx_layout = {}
-            self._idx_circular = {True: [], False: []}
-            self._idx_ratio = {}
-            self._subdir_mtimes = {}
-            self._dir_mtime = 0
-            self._last_full_walk_at = 0.0
-            # 删除磁盘缓存文件（pickle + json）
-            try:
-                base = self._cache_path()
-                for ext in (".pickle", ".json"):
-                    p = base + ext
-                    if os.path.exists(p):
-                        os.remove(p)
-            except OSError:
-                pass
-            self.force_rebuild = False
-
         t0 = time.time()
 
         # 1) 无内存缓存 -> 尝试加载磁盘缓存
         loaded_from_disk = False
-        if not self._cache:
+        if not force and not self._cache:
             dc = self._load_disk_cache()
             if dc is not None:
                 self._cache = dc.entries
@@ -583,20 +557,14 @@ class TemplateMatcher:
 
         # 3) 执行增量扫描
         total_entries_before = len(self._cache)
-        cache_file_count, total_file_count, dirs_scanned, dirs_skipped, did_full_walk = self._do_incremental_scan(check_cancel=check_cancel)
+        cache_file_count, total_file_count, dirs_scanned, dirs_skipped, did_full_walk = self._do_incremental_scan(check_cancel, force)
 
-        if check_cancel is not None and check_cancel():
-            self._log("[TemplateMatcher] 扫描被取消，提前返回（已扫部分保留，磁盘缓存不落盘）")
+        if not did_full_walk:
+            self._log("[TemplateMatcher] 扫描被取消，提前返回（保留原索引，磁盘缓存不落盘）")
             return self._cache
 
-        try:
-            self._dir_mtime = os.path.getmtime(self._template_dir)
-        except Exception as e:
-            logger.warning(f"获取模板目录 mtime 失败(scan_library): {e}")
-            self._dir_mtime = 0
-
-        if did_full_walk:
-            self._last_full_walk_at = time.time()
+        self._dir_mtime = self._subdir_mtimes[self._template_dir]
+        self._last_full_walk_at = time.time()
 
         # 4) 写磁盘缓存：合并阈值判断
         total_now = len(self._cache)
@@ -607,7 +575,7 @@ class TemplateMatcher:
             changed_ratio = 1.0
         # 触发写的条件：首次(loaded_from_disk 之前无内容) / force / 数量变了 / 变更达到阈值
         should_write = (
-            (total_now != total_entries_before and not loaded_from_disk)
+            total_now != total_entries_before
             or force
             or (loaded_from_disk and cache_file_count > 0)  # 从磁盘加载后又有增量，需要合并回写
             or (changed_ratio >= MERGE_WRITE_RATIO_THRESHOLD)
@@ -631,113 +599,74 @@ class TemplateMatcher:
         )
         return self._cache
 
-    def _do_incremental_scan(self, check_cancel=None) -> tuple[int, int, int, int, bool]:
-        """返回：(updated_count, total_file_count, dirs_scanned, dirs_skipped, did_full_walk)"""
-        # 收集所有子目录
-        all_dirs: list[str] = []
-        try:
-            for root, dirs, files in os.walk(self._template_dir, followlinks=False):
-                all_dirs.append(root)
-        except (PermissionError, OSError):
-            all_dirs = [self._template_dir]
-        did_full_walk = True
+    def _do_incremental_scan(self, check_cancel=None, force=False) -> tuple[int, int, int, int, bool]:
+        """单次遍历，同时发现子目录和变更文件。完整读取前不修改索引。"""
+        pending = [self._template_dir]
+        mtimes = {}
+        changed_dirs = set()
+        seen = set()
+        updates = {}
+        file_count = 0
+        # 旧版可能在共享目录不可用时写入了带时间戳的空缓存。
+        rebuild = force or not self._cache
+        while pending:
+            if check_cancel and check_cancel():
+                return 0, 0, 0, 0, False
+            directory = pending.pop()
+            mtime = os.path.getmtime(directory)
+            mtimes[directory] = mtime
+            prev = self._subdir_mtimes.get(directory)
+            changed = rebuild or prev is None or abs(prev - mtime) > 1e-6
+            if changed:
+                changed_dirs.add(directory)
+            # 让 OSError 传到 worker，不能把无法读取的目录当成空目录。
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if check_cancel and check_cancel():
+                        return 0, 0, 0, 0, False
+                    if entry.is_dir(follow_symlinks=False):
+                        if not (hasattr(entry, "is_junction") and entry.is_junction()):
+                            pending.append(entry.path)
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    file_count += 1
+                    if not changed:
+                        continue
+                    stem, ext = os.path.splitext(entry.name)
+                    if ext.lower() not in self.IMAGE_EXTENSIONS:
+                        continue
+                    key = stem.lower()
+                    seen.add(key)
+                    file_mtime = entry.stat(follow_symlinks=False).st_mtime
+                    old = self._cache.get(key)
+                    if (not rebuild and old and old.path == entry.path
+                            and abs(old._file_mtime - file_mtime) < 1e-6):
+                        continue
+                    tpl = self._create_template_entry(entry.path, entry.name)
+                    tpl._file_mtime = file_mtime
+                    updates[key] = tpl
 
-        current_mtimes: dict[str, float] = {}
-        for d in all_dirs:
-            try:
-                current_mtimes[d] = os.path.getmtime(d)
-            except OSError:
-                current_mtimes[d] = 0.0
-
-        # A) 目录变更判定
-        dirs_to_scan: set[str] = set()
-        dirs_skipped = 0
-        for d, mt in current_mtimes.items():
-            prev = self._subdir_mtimes.get(d)
-            if prev is None or abs(prev - mt) > 1e-6:
-                dirs_to_scan.add(d)
-            else:
-                dirs_skipped += 1
-
-        gone_dirs = [d for d in self._subdir_mtimes if d not in current_mtimes]
-        if gone_dirs:
-            self._purge_dirs(gone_dirs)
-
-        # B) 扫描变更目录内文件
-        updated_count = 0
-        total_file_count = 0
-        existing_keys_in_scanned_dirs: set[str] = set()
-
-        for d in dirs_to_scan:
-            if check_cancel is not None and check_cancel():
-                return updated_count, total_file_count, len(dirs_to_scan), dirs_skipped, False
-            try:
-                with os.scandir(d) as it:
-                    entries = list(it)
-            except (PermissionError, OSError):
-                entries = []
-
-            for entry in entries:
-                if check_cancel is not None and check_cancel():
-                    return updated_count, total_file_count, len(dirs_to_scan), dirs_skipped, False
-                try:
-                    if entry.is_file(follow_symlinks=False):
-                        total_file_count += 1
-                        ext = os.path.splitext(entry.name)[1].lower()
-                        if ext not in self.IMAGE_EXTENSIONS:
-                            continue
-                        key = os.path.splitext(entry.name)[0].lower()
-                        existing_keys_in_scanned_dirs.add(key)
-
-                        try:
-                            f_mtime = entry.stat(follow_symlinks=False).st_mtime
-                        except OSError:
-                            f_mtime = 0.0
-
-                        old = self._cache.get(key)
-                        if (old is not None
-                                and abs(old._file_mtime - f_mtime) < 1e-6
-                                and old.path == entry.path):
-                            continue
-
-                        tpl = self._create_template_entry(entry.path, entry.name)
-                        tpl._file_mtime = f_mtime
-                        self._upsert_entry(key, tpl, old)
-                        updated_count += 1
-                except OSError:
-                    continue
-
-        # C) 清理扫描目录下已删除的文件
-        if dirs_to_scan:
-            dirs_to_scan_set = set(dirs_to_scan)
-            stale_keys = []
-            for k, e in self._cache.items():
-                parent = os.path.dirname(e.path)
-                if parent in dirs_to_scan_set and k not in existing_keys_in_scanned_dirs:
-                    stale_keys.append(k)
-            for k in stale_keys:
-                self._remove_entry(k)
-                updated_count += 1
-
-        # D) 更新 subdir mtimes
-        new_sub = {}
-        for d in all_dirs:
-            new_sub[d] = current_mtimes.get(d, 0.0)
-        self._subdir_mtimes = new_sub
-
-        # 未扫描目录里的文件数计入总数
-        total_file_count += sum(
-            1 for e in self._cache.values()
-            if os.path.dirname(e.path) not in dirs_to_scan
-        )
-
-        return updated_count, total_file_count, len(dirs_to_scan), dirs_skipped, did_full_walk
-
-    def _purge_dirs(self, gone_dirs: list[str]):
-        gone_set = set(gone_dirs)
-        to_remove = [k for k, e in self._cache.items() if os.path.dirname(e.path) in gone_set]
-        for k in to_remove:
-            self._remove_entry(k)
+        if check_cancel and check_cancel():
+            return 0, 0, 0, 0, False
+        removed = 0
+        if rebuild:
+            # 大图库逐条从列表移除旧索引会退化为平方复杂度。
+            self._cache = {}
+            self._idx_pattern = {}
+            self._idx_layout = {}
+            self._idx_circular = {True: [], False: []}
+            self._idx_ratio = {}
+        elif changed_dirs or self._subdir_mtimes.keys() - mtimes.keys():
+            for key, old in list(self._cache.items()):
+                parent = os.path.dirname(old.path)
+                if parent not in mtimes or (parent in changed_dirs and key not in seen):
+                    self._remove_entry(key)
+                    removed += 1
+        for key, tpl in updates.items():
+            self._upsert_entry(key, tpl, self._cache.get(key))
+        self._subdir_mtimes = mtimes
+        return len(updates) + removed, file_count, len(changed_dirs), len(mtimes) - len(changed_dirs), True
 
     # ------------------------------------------------------------
     # 索引维护
@@ -831,9 +760,13 @@ class TemplateMatcher:
     # 匹配：预过滤 + 评分
     # ------------------------------------------------------------
 
-    def find_best_match(self, target_filename: str, *, prefer_size: bool = False) -> tuple[Optional[TemplateEntry], list[TemplateEntry]]:
+    def find_best_match(self, target_filename: str, *, prefer_size: bool = False,
+                        refresh: bool = True) -> tuple[Optional[TemplateEntry], list[TemplateEntry]]:
+        """默认刷新图库。刚完成扫描的调用方可传 refresh=False 复用当前索引。"""
         self._lock.acquire()
         try:
+            if refresh and self._template_dir:
+                self.scan_library()
             return self._find_best_match_impl(target_filename, prefer_size=prefer_size)
         finally:
             self._lock.release()
@@ -842,8 +775,6 @@ class TemplateMatcher:
         if not self._template_dir:
             self._log("⚠️ 请先设置模板库目录")
             return None, []
-
-        self.scan_library()
 
         target_parsed = parse_filename(target_filename)
         self._log(

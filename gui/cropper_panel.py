@@ -46,6 +46,7 @@ class CropperPanel(QWidget):
     """裁剪操作面板"""
     
     image_cropped = pyqtSignal(object)
+    _matcher_log = pyqtSignal(str)
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -54,7 +55,9 @@ class CropperPanel(QWidget):
         self._last_result: Image.Image | None = None
         self._bg_color: tuple[int, int, int] = (255, 255, 255)
         self._matcher = TemplateMatcher()
-        self._matcher.set_log_callback(self._on_matcher_log)
+        self._matcher_log.connect(self._on_matcher_log)
+        self._matcher.set_log_callback(self._matcher_log.emit)
+        self._match_cancelled = False
         self._target_parsed = None
         self._corner_programmatic = False
         self._app_settings = get_app_settings()
@@ -67,7 +70,7 @@ class CropperPanel(QWidget):
     
     def _on_matcher_log(self, msg: str):
         """接收匹配引擎日志"""
-        if hasattr(self, '_lbl_match_log'):
+        if not self._match_cancelled and hasattr(self, '_lbl_match_log'):
             self._lbl_match_log.setText(msg)
     
     def _build_source_box(self, parent_layout):
@@ -80,8 +83,6 @@ class CropperPanel(QWidget):
         self._ed_template_dir = QComboBox()
         self._ed_template_dir.setEditable(True)
         self._ed_template_dir.setPlaceholderText("模板库目录路径\u2026（点右侧 \u25be 选择历史记录）")
-        le = self._ed_template_dir.lineEdit()
-        le.textChanged.connect(self._on_template_dir_changed)
         self._ed_template_dir.currentIndexChanged.connect(self._on_template_history_selected)
         row_tpl_dir.addWidget(self._ed_template_dir, 1)
         self._btn_tpl_history = QToolButton()
@@ -94,6 +95,10 @@ class CropperPanel(QWidget):
         btn_tpl_dir = QPushButton("浏览\u2026")
         btn_tpl_dir.clicked.connect(self._pick_template_dir)
         row_tpl_dir.addWidget(btn_tpl_dir)
+        self._btn_refresh_gallery = QPushButton("刷新图库")
+        self._btn_refresh_gallery.setToolTip("重新扫描全部子目录，更新图库索引。大型网络图库可能需要几分钟。")
+        self._btn_refresh_gallery.clicked.connect(lambda: self._start_gallery_task(refresh_only=True))
+        row_tpl_dir.addWidget(self._btn_refresh_gallery)
         fg.addLayout(row_tpl_dir)
 
         row_target = QHBoxLayout()
@@ -394,7 +399,7 @@ class CropperPanel(QWidget):
         self._refresh_template_history_ui()
         # 恢复上次使用的目录
         last_dir = self._app_settings.get_default_template_dir()
-        if last_dir and os.path.isdir(last_dir):
+        if last_dir:
             self._set_template_dir_ui(last_dir)
             # 不立即扫描，避免启动卡；用户点"自动匹配"时再扫描或走磁盘缓存
 
@@ -441,9 +446,8 @@ class CropperPanel(QWidget):
             self._tpl_history_menu.addAction(a_clear)
 
     def _apply_template_dir_from_history(self, path: str):
-        """从历史记录选中：写入 ComboBox 并同步 matcher"""
+        """从历史记录选中，匹配时由后台线程应用目录。"""
         self._set_template_dir_ui(path)
-        self._on_template_dir_changed(path)  # 手动触发一次
 
     def _set_template_dir_ui(self, path: str):
         """只改 UI 文本（不触发信号）"""
@@ -539,7 +543,6 @@ class CropperPanel(QWidget):
         if not dir_path:
             return
         self._set_template_dir_ui(dir_path)
-        self._on_template_dir_changed(dir_path)
         # 记录到历史
         self._app_settings.add_template_history(dir_path)
         self._refresh_template_history_ui()
@@ -550,26 +553,9 @@ class CropperPanel(QWidget):
             return
         path = self._ed_template_dir.itemData(idx)
         if isinstance(path, str) and path:
-            # 写入编辑框（触发 textChanged -> _on_template_dir_changed）
             self._set_template_dir_ui(path)
-            self._on_template_dir_changed(path)
             self._app_settings.add_template_history(path)
             self._refresh_template_history_ui()
-
-    def _on_template_dir_changed(self, text: str):
-        """模板库目录变更时更新匹配引擎。
-
-        关键点：只有目录真正不同才调用 set_template_dir，否则会清掉内存缓存 + 索引。
-        """
-        text = (text or "").strip()
-        if not text:
-            return
-        if not os.path.isdir(text):
-            return
-        abs_dir = os.path.abspath(text)
-        if self._matcher.get_template_dir() != abs_dir:
-            # 只有不同时才设置（避免清空缓存）
-            self._matcher.set_template_dir(abs_dir)
 
     # ===== 自动匹配（异步 + 进度条 + 自动预览）=====
 
@@ -582,33 +568,40 @@ class CropperPanel(QWidget):
         3) 匹配成功后静默填充裁剪参数 → 自动触发预览生成
         4) 匹配结果日志显示在 _lbl_match_log 标签
         """
+        self._start_gallery_task(refresh_only=False)
+
+    def _start_gallery_task(self, *, refresh_only: bool):
         # 防重入
         if self._match_worker is not None and self._match_worker.isRunning():
-            QMessageBox.information(self, "提示", "正在匹配中，请稍候...")
+            QMessageBox.information(self, "提示", "图库任务正在进行，请稍候...")
             return
         if self._worker is not None and self._worker.isRunning():
             QMessageBox.information(self, "提示", "正在生成预览中，请稍候...")
             return
 
         target_name = self._ed_target_name.text().strip()
-        if not target_name:
+        if not refresh_only and not target_name:
             QMessageBox.information(self, "提示", "请输入目标文件名")
             return
 
         template_dir = self._ed_template_dir.lineEdit().text().strip()
-        if not template_dir or not os.path.isdir(template_dir):
+        if not template_dir:
             QMessageBox.information(self, "提示", "请先设置模板库目录")
             return
         template_dir = os.path.abspath(template_dir)
 
-        self._lbl_match_log.setText("正在匹配中...")
+        message = "正在刷新图库..." if refresh_only else "正在匹配模板..."
+        self._lbl_match_log.setText(message)
 
         # [Fix 0xC0000409] 安全退役旧 match worker（deleteLater），避免 C++ QThread
         #   对象在 GC 时析构导致堆损坏
         self._retire_match_worker()
 
         # 创建异步 Worker
-        self._match_worker = AutoMatchWorker(template_dir, target_name, self._matcher, parent=self)
+        self._match_cancelled = False
+        self._match_worker = AutoMatchWorker(
+            template_dir, target_name, self._matcher, parent=self, refresh_only=refresh_only
+        )
         self._match_worker.finished_ok.connect(
             lambda best, candidates, dt, stats: self._on_match_done(
                 best, candidates, dt, stats, template_dir, target_name
@@ -616,25 +609,63 @@ class CropperPanel(QWidget):
         )
         self._match_worker.finished_err.connect(self._on_match_err)
         self._match_worker.progress.connect(self._on_progress)
-        self._match_worker.log_msg.connect(self._lbl_match_log.setText)
+        self._match_worker.log_msg.connect(self._on_matcher_log)
+        self._match_worker.finished.connect(self._match_finished)
         # [Fix 0xC0000409] 连接 finished → deleteLater，由 Qt 事件循环
         #   在线程真正结束后释放对象，避免 GC 析构仍在运行的 QThread
         self._match_worker.finished.connect(self._match_worker.deleteLater)
 
-        self._show_progress("正在匹配模板...")
-        self._progress.setRange(0, 100)
+        self._show_progress(message)
+        self._progress.setCancelButtonText("取消")
+        self._progress.canceled.connect(self._cancel_match)
+        if not refresh_only:
+            self._progress.setRange(0, 100)
+        self._match_started = time.monotonic()
+        timer = QTimer(self._progress)
+        timer.timeout.connect(self._update_match_elapsed)
+        timer.start(1000)
         self._match_worker.start()
+
+    def _update_match_elapsed(self):
+        if self._match_worker is None or self._progress is None or self._match_cancelled:
+            return
+        elapsed = int(time.monotonic() - self._match_started)
+        phase = "正在扫描模板库" if self._progress.value() < 60 else "正在匹配源图"
+        if self._match_worker.refresh_only:
+            phase = "正在刷新图库"
+        self._progress.setLabelText(f"{phase}（已用 {elapsed} 秒）")
+
+    def _cancel_match(self):
+        if self._match_worker is None:
+            return
+        self._match_cancelled = True
+        self._match_worker.requestInterruption()
+        self._progress.deleteLater()
+        self._progress = None
+        self._lbl_match_log.setText("已请求取消，等待当前文件访问结束…")
+
+    def _match_finished(self):
+        if self.sender() is self._match_worker:
+            self._match_worker = None
+            if self._match_cancelled:
+                self._lbl_match_log.setText("刷新已取消" if self.sender().refresh_only else "匹配已取消")
 
     def _on_match_done(self, best, candidates, match_dt, stats, template_dir, target_name):
         """自动匹配完成回调（主线程）。"""
-        self._hide_progress()
-        # [Fix 0xC0000409-v2] 置 None 安全（parent=self 托管 C++ 对象）
+        if self._match_cancelled or self._match_worker is None:
+            return
+        refresh_only = self._match_worker.refresh_only
         self._match_worker = None
+        self._hide_progress()
 
         # 记录到历史（带扫描后的总数），并写默认目录
         total = stats.get("total", 0) if stats else 0
         self._app_settings.add_template_history(template_dir, total_files=int(total))
         self._refresh_template_history_ui()
+
+        if refresh_only:
+            self._lbl_match_log.setText(f"图库刷新完成，共 {total:,} 张图片，耗时 {match_dt:.1f} 秒")
+            return
 
         # 解析目标文件名获取完整裁剪参数（含圆角）
         target_parsed = parse_filename(target_name)
@@ -670,11 +701,14 @@ class CropperPanel(QWidget):
 
     def _on_match_err(self, err_msg: str):
         """自动匹配异常回调。"""
-        self._hide_progress()
-        # [Fix 0xC0000409-v2] 置 None 安全（parent=self 托管 C++ 对象）
+        if self._match_cancelled or self._match_worker is None:
+            return
+        refresh_only = self._match_worker.refresh_only
         self._match_worker = None
-        self._lbl_match_log.setText(f"❌ 匹配出错: {err_msg}")
-        QMessageBox.critical(self, "匹配失败", err_msg)
+        self._hide_progress()
+        title = "图库刷新失败" if refresh_only else "匹配失败"
+        self._lbl_match_log.setText(f"❌ {title}：{err_msg}")
+        QMessageBox.critical(self, title, err_msg)
 
     def _apply_match_params(self, target_parsed, best):
         """将匹配结果填充到 UI 控件。保持原有填充逻辑，仅抽成独立方法。"""
@@ -1051,9 +1085,11 @@ class CropperPanel(QWidget):
         QMessageBox.critical(self, "裁剪失败", err_msg)
 
     def _on_progress(self, value: int, msg: str):
+        if self._match_cancelled and self.sender() is self._match_worker:
+            return
         if self._progress is not None:
             self._progress.setLabelText(msg)
-            if value > 0:
+            if value > 0 and self._progress.maximum() > 0:
                 self._progress.setValue(value)
 
     def _show_progress(self, msg: str):
@@ -1066,8 +1102,9 @@ class CropperPanel(QWidget):
 
     def _hide_progress(self):
         if self._progress is not None:
-            self._progress.close()
-            self._progress = None
+            dialog, self._progress = self._progress, None
+            dialog.close()
+            dialog.deleteLater()
     
     def get_last_result(self) -> Image.Image | None:
         return self._last_result

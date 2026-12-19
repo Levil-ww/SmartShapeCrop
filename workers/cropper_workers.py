@@ -60,9 +60,10 @@ class AutoMatchWorker(QThread):
     progress = pyqtSignal(int, str)
     log_msg = pyqtSignal(str)
 
-    def __init__(self, template_dir: str, target_name: str, matcher: TemplateMatcher, parent=None):
+    def __init__(self, template_dir: str, target_name: str, matcher: TemplateMatcher, parent=None, *, refresh_only=False):
         super().__init__(parent)
         self._template_dir = template_dir
+        self.refresh_only = refresh_only
         self._target_name = target_name
         self._matcher = matcher
 
@@ -72,32 +73,36 @@ class AutoMatchWorker(QThread):
             if self._matcher.get_template_dir() != self._template_dir:
                 self._matcher.set_template_dir(self._template_dir)
 
-            self.progress.emit(10, "正在扫描模板库...")
-            self.log_msg.emit("正在扫描模板库...")
+            message = "正在刷新图库..." if self.refresh_only else "正在扫描模板库..."
+            self.progress.emit(10, message)
+            self.log_msg.emit(message)
 
             t0 = time.time()
-            self._matcher.scan_library(force=False, check_cancel=self.isInterruptionRequested)
+            library = self._matcher.scan_library(force=self.refresh_only, check_cancel=self.isInterruptionRequested)
 
             if self.isInterruptionRequested():
                 self.log_msg.emit("模板扫描已取消")
                 return
 
+            if self.refresh_only:
+                self.finished_ok.emit(None, [], time.time() - t0, {"total": len(library)})
+                return
+
             self.progress.emit(60, "正在匹配源图...")
             self.log_msg.emit("正在匹配源图...")
 
-            best, candidates = self._matcher.find_best_match(self._target_name, prefer_size=True)
+            best, candidates = self._matcher.find_best_match(self._target_name, prefer_size=True, refresh=False)
+            if self.isInterruptionRequested():
+                return
             match_dt = time.time() - t0
 
             self.progress.emit(100, "匹配完成")
             self.log_msg.emit(f"匹配完成，耗时 {match_dt:.2f}s")
 
-            stats = {}
-            try:
-                stats = self._matcher.get_library_stats()
-            except Exception:
-                pass
-
-            self.finished_ok.emit(best, candidates, match_dt, stats)
+            self.finished_ok.emit(best, candidates, match_dt, {"total": len(library)})
+        except OSError as exc:
+            if not self.isInterruptionRequested():
+                self.finished_err.emit(f"无法读取模板库，请检查网络连接和目录权限。\n{exc}")
         except Exception as e:
             traceback.print_exc()
             self.finished_err.emit(str(e))

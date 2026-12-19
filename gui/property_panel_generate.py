@@ -141,7 +141,7 @@ class _GenerateMixin:
             return
 
         tpl_dir = self._pool_tpl_dir.lineEdit().text().strip()
-        if not tpl_dir or not os.path.isdir(tpl_dir):
+        if not tpl_dir or (not os.path.normpath(tpl_dir).startswith("\\\\") and not os.path.isdir(tpl_dir)):
             self._set_pool_status("请先选择正确的模板库目录", is_error=True)
             return
 
