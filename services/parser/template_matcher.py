@@ -761,17 +761,18 @@ class TemplateMatcher:
     # ------------------------------------------------------------
 
     def find_best_match(self, target_filename: str, *, prefer_size: bool = False,
-                        refresh: bool = True) -> tuple[Optional[TemplateEntry], list[TemplateEntry]]:
+                        regular_only: bool = False, refresh: bool = True) -> tuple[Optional[TemplateEntry], list[TemplateEntry]]:
         """默认刷新图库。刚完成扫描的调用方可传 refresh=False 复用当前索引。"""
         self._lock.acquire()
         try:
             if refresh and self._template_dir:
                 self.scan_library()
-            return self._find_best_match_impl(target_filename, prefer_size=prefer_size)
+            return self._find_best_match_impl(target_filename, prefer_size=prefer_size, regular_only=regular_only)
         finally:
             self._lock.release()
 
-    def _find_best_match_impl(self, target_filename: str, *, prefer_size: bool = False) -> tuple[Optional[TemplateEntry], list[TemplateEntry]]:
+    def _find_best_match_impl(self, target_filename: str, *, prefer_size: bool = False,
+                              regular_only: bool = False) -> tuple[Optional[TemplateEntry], list[TemplateEntry]]:
         if not self._template_dir:
             self._log("⚠️ 请先设置模板库目录")
             return None, []
@@ -782,7 +783,7 @@ class TemplateMatcher:
             f"尺寸={target_parsed.width_cm}x{target_parsed.height_cm}cm, 布局={target_parsed.layout}"
         )
 
-        candidate_keys = self._prefilter_candidates(target_parsed)
+        candidate_keys = self._prefilter_candidates(target_parsed, regular_only=regular_only)
 
         candidates: list[TemplateEntry] = []
         tgt = target_parsed
@@ -876,6 +877,8 @@ class TemplateMatcher:
             e = self._cache.get(k)
             if e is None:
                 continue
+            if regular_only and ('定制尺寸' not in e.filename or '裁剪有图' in e.filename):
+                continue
             if (not e._product_name and not e._pattern_name
                     and e._width_cm <= 0 and e._height_cm <= 0):
                 continue
@@ -968,7 +971,7 @@ class TemplateMatcher:
             self._log("❌ 未找到匹配的模板")
             return None, []
 
-    def _prefilter_candidates(self, target: ParsedFilename) -> set[str]:
+    def _prefilter_candidates(self, target: ParsedFilename, *, regular_only: bool = False) -> set[str]:
         """
         v2 预过滤策略（防爆 + 召回兼顾）：
 
@@ -1002,6 +1005,10 @@ class TemplateMatcher:
             true_circ = set(self._idx_circular.get(True, []))
             shape_pool = all_keys - true_circ
 
+        if regular_only:
+            shape_pool = {k for k in shape_pool if '定制尺寸' in self._cache[k].filename
+                          and '裁剪有图' not in self._cache[k].filename}
+
         # [Fix 排除已裁剪素材 2026-08-31]
         # 目标有圆角要求时，排除模板库中已经带圆角的条目（即已经被裁剪过的成品图）。
         # 原因：圆角裁剪工具的源素材必须是"原始未裁剪图"，已带圆角的图无法再被正确裁圆角。
@@ -1016,15 +1023,19 @@ class TemplateMatcher:
         # --- B. 有花型名 ---
         if target_pattern:
             pattern_bucket_keys: set[str] = set()
+            pattern_index = self._idx_pattern
+            if regular_only:
+                pattern_index = {pat: [k for k in keys if k in shape_pool]
+                                 for pat, keys in self._idx_pattern.items()}
 
             # B1. 精确
-            if target_pattern in self._idx_pattern:
-                pattern_bucket_keys.update(self._idx_pattern[target_pattern])
+            if target_pattern in pattern_index:
+                pattern_bucket_keys.update(pattern_index[target_pattern])
 
             # B2. 左前缀：idx_pat 以 target_pattern 开头
             #     例：target = "克罗印花" → 匹配 "克罗印花a"/"克罗印花-春"，不匹配 "中古大花"
             if len(pattern_bucket_keys) < MIN_CANDIDATES:
-                for idx_pat, ks in self._idx_pattern.items():
+                for idx_pat, ks in pattern_index.items():
                     if not idx_pat or idx_pat == target_pattern:
                         continue
                     if idx_pat.startswith(target_pattern):
@@ -1034,7 +1045,7 @@ class TemplateMatcher:
 
             # B3. 若仍不够才开包含桶（防爆：短字禁用 + 容量上限）
             if len(pattern_bucket_keys) < MIN_CANDIDATES and len(target_pattern) >= 2:
-                for idx_pat, ks in self._idx_pattern.items():
+                for idx_pat, ks in pattern_index.items():
                     if not idx_pat or idx_pat == target_pattern:
                         continue
                     # 跳过已加过的左前缀桶
@@ -1066,9 +1077,9 @@ class TemplateMatcher:
             if len(candidate_keys) > BUCKET_MAX_CAPACITY:
                 # 不直接截断：优先保留精确+左前缀集合与 shape_pool 的交集部分，然后再在包含桶里采样
                 exact_and_prefix = set()
-                if target_pattern in self._idx_pattern:
-                    exact_and_prefix.update(self._idx_pattern[target_pattern])
-                for idx_pat, ks in self._idx_pattern.items():
+                if target_pattern in pattern_index:
+                    exact_and_prefix.update(pattern_index[target_pattern])
+                for idx_pat, ks in pattern_index.items():
                     if idx_pat.startswith(target_pattern) and idx_pat != target_pattern:
                         exact_and_prefix.update(ks)
                 core = shape_pool & exact_and_prefix

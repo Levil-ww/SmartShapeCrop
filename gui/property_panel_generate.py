@@ -184,6 +184,7 @@ class _GenerateMixin:
             user_margins=user_margins,
             user_multihole_params=user_multihole_params,
             lshape_params=(self._get_lshape_params() if source == 'lshape' else None),
+            regular_only=(source == 'pool' and '裁剪有图' in target_name),
             parent=self)
         worker.progress.connect(self._on_pool_progress)
         worker.finished_ok.connect(self._on_pool_finished_ok)
@@ -472,6 +473,8 @@ class _GenerateMixin:
             holes_wh=holes_wh,
             single_wh=single_wh,
             parent=self,
+            regular_only=(getattr(self, '_last_generate_source', '') == 'pool'
+                          and '裁剪有图' in target_name),
         )
         self._inner_match_worker = worker
         self._pending_inner_sketch_result = sketch_result

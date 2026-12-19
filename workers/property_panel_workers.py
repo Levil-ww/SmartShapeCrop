@@ -101,7 +101,7 @@ class _InnerMatchWorker(QThread):
                  target_name: str,
                  is_multi_hole: bool, holes_wh: list,
                  single_wh: tuple | None,
-                 parent=None):
+                 parent=None, regular_only: bool = False):
         """参数均为纯数据（matcher 引用 + 文本/数值），不携带 GUI 对象。
 
         is_multi_hole: 多洞模式（洞数≥2）标志
@@ -115,6 +115,7 @@ class _InnerMatchWorker(QThread):
         self._is_multi = bool(is_multi_hole)
         self._holes_wh = list(holes_wh or [])
         self._single_wh = single_wh
+        self._regular_only = regular_only
 
     def run(self):
         try:
@@ -170,7 +171,8 @@ class _InnerMatchWorker(QThread):
                         continue
                     _q = _tmpl.format(W=_w, H=_h) if _tmpl else ""
                     if _q:
-                        _best, _ = self._matcher.find_best_match(_q)
+                        _best, _ = (self._matcher.find_best_match(_q, regular_only=True)
+                                    if self._regular_only else self._matcher.find_best_match(_q))
                         if _best is not None:
                             _path = _best.path
                             holes_out.append({'path': _path, 'score': float(_best.score)})
@@ -211,7 +213,8 @@ class _InnerMatchWorker(QThread):
                         inner_query = (f"{pat}-裁剪有图-{inner_w_cm:.1f}x{inner_h_cm:.1f}CM"
                                        if pat else "")
                 if inner_query:
-                    best_inner, _ = self._matcher.find_best_match(inner_query)
+                    best_inner, _ = (self._matcher.find_best_match(inner_query, regular_only=True)
+                                     if self._regular_only else self._matcher.find_best_match(inner_query))
                     if best_inner is not None:
                         result['inner_match_info'] = (f"内挖素材：{os.path.basename(best_inner.path)} "
                                                       f"(score={best_inner.score:.1f})\n")
@@ -294,7 +297,8 @@ class PoolRenderWorker(QThread):
                  lshape_params: dict = None,
                  parent=None,
                  composite_params: dict = None,
-                 pool_shape_mode: str = "auto"):
+                 pool_shape_mode: str = "auto",
+                 regular_only: bool = False):
         """
         composite_params: 综合面板纯数据快照；独立于 L 形及多洞参数。
 
@@ -328,6 +332,7 @@ class PoolRenderWorker(QThread):
         self._target = target_filename
         self._sketch = sketch_path
         self._pool_shape_mode = pool_shape_mode
+        self._regular_only = regular_only
         self._pre_parsed = pre_parsed_result  # 预解析结果（来自 PropertyPanel 自动解析）
         self._user_margins = user_margins  # 用户手动修改的边距（覆盖 pre_parsed）
         # ===== [MULTI-HOLE Add-On 2026-08-29] UI 多洞改动 → Worker 覆盖 =====
@@ -430,7 +435,11 @@ class PoolRenderWorker(QThread):
         if self._matcher.get_template_dir() != os.path.abspath(self._template_dir):
             self._matcher.set_template_dir(os.path.abspath(self._template_dir))
         self._matcher.scan_library(force=False)
-        best, candidates = self._matcher.find_best_match(self._target)
+        regular_only = self._regular_only
+        if regular_only:
+            best, candidates = self._matcher.find_best_match(self._target, regular_only=True)
+        else:
+            best, candidates = self._matcher.find_best_match(self._target)
         # 综合面板常使用“产品-花型-宽x高CM裁剪有图”长文件名；
         # 若完整名未命中，按解析后的花型名 + 标准尺寸查询一次，兼容模板库命名差异。
         if best is None and self._composite_params is not None:
@@ -444,7 +453,8 @@ class PoolRenderWorker(QThread):
         if best is None:
             self.finished_err.emit(
                 f"在模板库中未找到匹配的花型（目标花型={parsed.pool_pattern_name or parsed.pattern_name}）。\n"
-                "请确认模板库目录是否正确，或模板文件名包含该花型名。"
+                + ("请确认模板库中有名称含‘定制尺寸’且不含‘裁剪有图’的对应花型素材。"
+                   if regular_only else "请确认模板库目录是否正确，或模板文件名包含该花型名。")
             )
             return None
         self._log(

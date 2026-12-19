@@ -60,6 +60,17 @@ def test_generate_button_passes_selected_mode(property_panel, tmp_path, monkeypa
     assert (worker._user_multihole is not None) == (mode == 'multi')
 
 
+@pytest.mark.parametrize('target,expected', [
+    ('双面格-定制-裁剪有图-戴安娜;60x100CM', True),
+    ('双面格-定制-定制尺寸-戴安娜;60x100CM', False),
+])
+def test_pool_generate_passes_regular_material_rule(property_panel, tmp_path, monkeypatch, target, expected):
+    monkeypatch.setattr(PoolRenderWorker, 'start', lambda self: None)
+    property_panel._pool_tpl_dir.lineEdit().setText(str(tmp_path))
+    property_panel._pool_start_generate_worker('pool', target)
+    assert property_panel._pool_worker._regular_only is expected
+
+
 @pytest.mark.parametrize('mode', ['single', 'multi'])
 def test_upload_passes_selected_mode(property_panel, tmp_path, monkeypatch, mode):
     panel = property_panel
