@@ -342,7 +342,6 @@ def _find_first_color_change_from_edge(
         变化则返回 None。
     """
     w, h = img.size
-    arr = np.array(img, dtype=np.float64)
     outer = np.array(outer_color, dtype=np.float64)
 
     scan_configs = [
@@ -361,19 +360,17 @@ def _find_first_color_change_from_edge(
             if depth < 5:
                 continue
             if edge == 'bottom':
-                y_indices = np.arange(h - 1, h - 1 - depth, -1)
+                seq = np.asarray(img.crop((pos, h - depth, pos + 1, h)), dtype=np.float64)[::-1, 0, :]
             else:
-                y_indices = np.arange(depth)
-            seq = arr[y_indices, pos, :]
+                seq = np.asarray(img.crop((pos, 0, pos + 1, depth)), dtype=np.float64)[:, 0, :]
         else:
             depth = min(MAX_SCAN_LIMIT, w // 6)
             if depth < 5:
                 continue
             if edge == 'left':
-                x_indices = np.arange(depth)
+                seq = np.asarray(img.crop((0, pos, depth, pos + 1)), dtype=np.float64)[0, :, :]
             else:
-                x_indices = np.arange(w - 1, w - 1 - depth, -1)
-            seq = arr[pos, x_indices, :]
+                seq = np.asarray(img.crop((w - depth, pos, w, pos + 1)), dtype=np.float64)[0, ::-1, :]
 
         # 计算与 outer_color 的 ΔE
         diff = np.sqrt(np.sum((seq - outer) ** 2, axis=1))

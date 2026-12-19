@@ -365,14 +365,15 @@ def _estimate_outer_background(img: Image.Image, ring_px: int = 5) -> tuple[int,
     该颜色用于区分"产品外背景"与"真正的边框层"，避免把外背景误判为
     需要保留/重绘的边框。
     """
-    arr = np.array(img, dtype=np.float64)
-    h, w = arr.shape[:2]
+    w, h = img.size
     ring = max(1, min(ring_px, min(w, h) // 20))
 
-    top = arr[:ring, :, :]
-    bottom = arr[-ring:, :, :]
-    left = arr[ring:-ring, :ring, :]
-    right = arr[ring:-ring, -ring:, :]
+    # 仅转换原算法实际使用的边缘，避免整图 float64 副本。
+    top = np.asarray(img.crop((0, 0, w, ring)), dtype=np.float64)
+    bottom = np.asarray(img.crop((0, h - ring, w, h)), dtype=np.float64)
+    middle_end = max(ring, h - ring)
+    left = np.asarray(img.crop((0, ring, ring, middle_end)), dtype=np.float64)
+    right = np.asarray(img.crop((w - ring, ring, w, middle_end)), dtype=np.float64)
 
     samples = np.concatenate([
         top.reshape(-1, 3),
