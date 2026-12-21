@@ -315,6 +315,7 @@ class CompositePanel(LShapePanel):
             # 综合识别的挖角是"标准多角"语义：先退出阶梯模式，避免 get_cuts_cm() 返回空
             if getattr(self, '_staircase_mode', False):
                 self._set_staircase_mode(False)
+            valid = self._corner_control.recognized_cuts(valid)
             self.set_lshape_cuts(valid)
             primary = valid[0]
         else:
@@ -351,8 +352,11 @@ class CompositePanel(LShapePanel):
         lshape_debug = (getattr(result, 'debug', {}) or {}).get('lshape', {}) or {}
         stair_rects = (lshape_debug.get('cuts_cm') or []
                        if lshape_debug.get('pattern') == 'single_edge_stepped' else [])
-        if stair_rects:
-            self.set_cut_rects(stair_rects)
+        keep_groups = self._corner_control.keep_stair_groups()
+        if keep_groups:
+            self._sync_staircase_snapshot()
+        elif stair_rects:
+            self.set_cut_rects(self._corner_control.recognized_stairs(stair_rects))
             self._params_source = 'recognize'
         else:
             self._echo_composite_cuts(list(result.cuts_cm or []))
@@ -364,7 +368,8 @@ class CompositePanel(LShapePanel):
             f"（画布 {self.get_outer_w_cm() + CUT_LOSS_CM:.1f} × {self.get_outer_h_cm() + CUT_LOSS_CM:.1f} cm），"
             f"中心洞 {result.hole_w_cm:.2f} × {result.hole_h_cm:.2f} cm，"
             f"{cuts_n} 处挖角，边距 上{result.margin_top_cm:.2f}/下{result.margin_bottom_cm:.2f}"
-            f"/左{result.margin_left_cm:.2f}/右{result.margin_right_cm:.2f} cm")
+            f"/左{result.margin_left_cm:.2f}/右{result.margin_right_cm:.2f} cm"
+            + ("，保留手选的多角位阶梯，请核对各角尺寸。" if keep_groups else ""))
         self.composite_params_changed.emit(self.get_composite_params())
         self.composite_recognize_finished.emit(result)
 

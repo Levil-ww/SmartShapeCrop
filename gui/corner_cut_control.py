@@ -30,6 +30,8 @@ class CornerCutControl(QWidget):
         self._stair_corner = None
         self._stair_rows_container = None
         self._corner_rows = []
+        self._manual_corners = {}
+        self._manual_stair_groups = False
         self._gb_l = None
         self._cb_lcorner = None
         self._sp_lw = None
@@ -74,6 +76,7 @@ class CornerCutControl(QWidget):
         mode = self._mode_combo.currentData()
         if mode == self.get_mode():
             return
+        self._manual_stair_groups = False
         if mode in ('staircase', 'multicorner_staircase') and panel._staircase_mode:
             rects = self.get_cut_rects_cm()
             if mode == 'staircase' and rects:
@@ -157,6 +160,8 @@ class CornerCutControl(QWidget):
                            ("左下角", "bl"), ("右下角", "br")):
             self._stair_corner.addItem(text, data)
         self._stair_corner.setCurrentIndex(1)
+        self._stair_corner.activated.connect(
+            lambda _: self._remember_corner(0, self._stair_corner))
         self._stair_corner.currentIndexChanged.connect(panel._parameter_control.on_staircase_changed)
         row_corner.addWidget(self._stair_corner, 1)
         form.addLayout(row_corner)
@@ -221,6 +226,7 @@ class CornerCutControl(QWidget):
             group['remove'] = remove
             actions.addWidget(remove)
             self.update_buttons(group)
+            box.clicked.connect(self._remember_stair_groups)
             box.toggled.connect(self._panel._parameter_control.on_staircase_changed)
             grid.addWidget(box, index // 2, index % 2)
         self._multi_stair_margin_hint = self._build_margin_hint(self._gb_multi_staircase)
@@ -333,6 +339,46 @@ class CornerCutControl(QWidget):
     def build_manual_params(self, outer_w_cm: float, outer_h_cm: float) -> dict:
         return self._panel._parameter_control.build_manual_params(outer_w_cm, outer_h_cm)
 
+    def clear_manual_corners(self):
+        self._manual_corners.clear()
+        self._manual_stair_groups = False
+
+    def _remember_stair_groups(self):
+        self._manual_stair_groups = True
+
+    def keep_stair_groups(self):
+        # 单边识别无法可靠地把尺寸分配给手选的多个阶梯组。
+        return self._multicorner_staircase_mode and self._manual_stair_groups
+
+    def _remember_corner(self, row, combo):
+        # activated 只来自用户操作，重新确认当前选项也会触发。
+        self._manual_corners[row] = combo.currentData()
+
+    def recognized_primary(self, detected, cuts):
+        if self._manual_corners and cuts:
+            return cuts[0]['corner']
+        return self._manual_corners.get(0, detected)
+
+    def recognized_stairs(self, rects):
+        target = self._manual_corners.get(0)
+        if not target:
+            return rects
+        return [dict(rect, anchor=target) for rect in rects]
+
+    def recognized_cuts(self, cuts):
+        """按行保留手选方向。目标角已被别行识别时交换方向，避免重复挖角。"""
+        resolved = [dict(cut) for cut in cuts]
+        for row, cut in enumerate(resolved):
+            target = self._manual_corners.get(row)
+            if not target or target == cut['corner']:
+                continue
+            for other in resolved:
+                if other['corner'] == target:
+                    other['corner'] = cut['corner']
+                    break
+            cut['corner'] = target
+        return resolved
+
     def build_standard_ui(self):
         """创建标准多角参数组，并返回可插入宿主布局的 GroupBox。"""
         panel = self._panel
@@ -353,6 +399,8 @@ class CornerCutControl(QWidget):
             width = panel._dspin(0, 450, 0.0)
             height = panel._dspin(0, 450, 0.0)
             enabled.toggled.connect(panel._parameter_control.on_standard_changed)
+            combo.activated.connect(
+                lambda _, i=row_index, c=combo: self._remember_corner(i, c))
             combo.currentIndexChanged.connect(panel._parameter_control.on_standard_changed)
             width.valueChanged.connect(panel._parameter_control.on_standard_changed)
             height.valueChanged.connect(panel._parameter_control.on_standard_changed)

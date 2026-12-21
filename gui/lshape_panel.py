@@ -600,6 +600,7 @@ class LShapePanel(QWidget):
 
         与原 _pool_load_sketch_from_path 中缩略图显示逻辑一致。
         """
+        self.set_sketch_path_for_view(sketch_path)
         if not sketch_path or not os.path.isfile(sketch_path):
             self._sketch_control.set_path("")
             self._sk_preview.clear()
@@ -611,7 +612,6 @@ class LShapePanel(QWidget):
             return
         pm = QPixmap(sketch_path)
         if not pm.isNull():
-            self._sketch_control.set_path(sketch_path)
             self._sk_preview.setPixmap(pm.scaled(
                 self._sk_preview.size(),
                 Qt.KeepAspectRatio, Qt.SmoothTransformation))
@@ -634,6 +634,9 @@ class LShapePanel(QWidget):
 
     def set_sketch_path_for_view(self, path: str):
         """PropertyPanel 回填草图路径（供点击缩略图查看大图用）。"""
+        previous = self._sketch_control.path()
+        if not path or (previous and previous != path):
+            self._corner_control.clear_manual_corners()
         self._sketch_control.set_path(path)
 
     # ====================================================================
@@ -974,6 +977,15 @@ class LShapePanel(QWidget):
         is_staircase = debug.get('pattern') == 'single_edge_stepped'
         stair_cut_rects = debug.get('cuts_cm', []) if is_staircase else []
 
+        suggestions = []
+        if stair_cut_rects:
+            stair_cut_rects = self._corner_control.recognized_stairs(stair_cut_rects)
+            corner = stair_cut_rects[0].get('anchor', corner)
+        elif not is_staircase:
+            suggestions = self._corner_control.recognized_cuts(
+                self._extract_multicorner_suggestions(result))
+            corner = self._corner_control.recognized_primary(corner, suggestions)
+
         # 先回填外框 SpinBox：阶梯路径 set_cut_rects → _on_staircase_changed
         # 会从 SpinBox 读取外框写入 _lshape_params，顺序颠倒会用旧值覆盖识别结果
         _TRIM = CUT_LOSS_CM
@@ -982,6 +994,15 @@ class LShapePanel(QWidget):
             max(0.0, float(result.outer_w_cm) + _TRIM) if result.outer_w_cm > 0 else current_w,
             max(0.0, float(result.outer_h_cm) + _TRIM) if result.outer_h_cm > 0 else current_h,
             block_signals=True)
+        if self._corner_control.keep_stair_groups():
+            self._sync_staircase_snapshot()
+            self._set_status("外框已更新，保留手选的多角位阶梯，请核对各角尺寸。")
+            if self.get_cut_rects_cm():
+                self.lshape_applied.emit(self._lshape_params)
+                self.generate_requested.emit()
+            return
+        if not is_staircase and self._staircase_mode:
+            self._set_staircase_mode(False)
         self._lshape_params = {
             'corner': corner,
             'cut_w_cm': max(0.0, cut_w_cm),
@@ -993,10 +1014,8 @@ class LShapePanel(QWidget):
         if is_staircase and stair_cut_rects:
             self._lshape_params['cut_rects'] = stair_cut_rects
             self.set_cut_rects(stair_cut_rects)
-        else:
-            suggestions = self._extract_multicorner_suggestions(result)
-            if suggestions:
-                self.set_lshape_cuts(suggestions)
+        elif suggestions:
+            self.set_lshape_cuts(suggestions)
         _corner_label = {
             'tl': '左上角', 'tr': '右上角', 'bl': '左下角', 'br': '右下角',
         }.get(corner, corner or '未知')
@@ -1043,7 +1062,6 @@ class LShapePanel(QWidget):
                 lines.append(
                     f"L形草图识别：corner={corner}，挖角 {cut_w_cm:.1f} × {cut_h_cm:.1f} cm")
             consistency = float(getattr(result, 'self_consistency', 0.0) or 0.0)
-            suggestions = self._extract_multicorner_suggestions(result)
             low_confidence = consistency < 0.75
             self._gb_lshape_recog.setProperty('lowConfidence', low_confidence)
             self._gb_lshape_recog.style().unpolish(self._gb_lshape_recog)
@@ -1111,6 +1129,7 @@ class LShapePanel(QWidget):
 
     def clear_lshape_params(self):
         """清除 L 形参数（草图被清除时调用）。"""
+        self._corner_control.clear_manual_corners()
         self._lshape_params = None
         if self._staircase_mode:
             self._set_staircase_mode(False)
