@@ -226,6 +226,47 @@ def _make_zhuangyuanmiji_material(size=(800, 610)) -> Image.Image:
 # 1. detect_border_profile —— 结构检测
 # ---------------------------------------------------------------------------
 
+def test_manshenghua_brown_frame_on_both_bottom_cuts():
+    """84×235 cm 蔓生花的褐线宽 36 px，缩短边距以减小测试图。"""
+    src = Image.new('RGB', (1600, 1200), (220, 200, 176))
+    draw = ImageDraw.Draw(src)
+    brown = (168, 148, 123)
+    for inset, width, color in [(0, 12, (1, 0, 0)), (12, 100, (247, 233, 206)),
+                                (112, 36, brown)]:
+        draw.rectangle((inset, inset, 1599 - inset, 1199 - inset),
+                       outline=color, width=width)
+    canvas = np.asarray(src).copy()
+    for corner, width in [('br', 400), ('bl', 600)]:
+        assert apply_lshape_border_completion(
+            canvas, src, RectShape(x=0, y=0, w=1600, h=1200),
+            corner, width, 200, src_material_img=src, scale_x=1., scale_y=1.)
+    for x in (300, 1400):
+        np.testing.assert_array_equal(canvas[870, x], brown)
+    for x in (730, 1070):
+        np.testing.assert_array_equal(canvas[980, x], brown)
+
+
+def test_fuguahuacong_black_frame_after_light_margin():
+    """复古花丛的黑框宽 33–35 px，框内文字不应被当成下一层。"""
+    cream = (254, 254, 244)
+    src = Image.new('RGB', (1600, 1400), cream)
+    draw = ImageDraw.Draw(src)
+    draw.rectangle((0, 0, 1599, 1399), outline='black', width=11)
+    draw.rectangle((191, 172, 1391, 1237), fill='black')
+    draw.rectangle((224, 207, 1357, 1202), fill=cream)
+    draw.text((300, 1180), 'THE SECRET OF STAYING YOUNG', fill='black')
+    canvas = np.asarray(src).copy()
+    for corner, width in [('br', 400), ('bl', 600)]:
+        assert apply_lshape_border_completion(
+            canvas, src, RectShape(x=0, y=0, w=1600, h=1400),
+            corner, width, 300, src_material_img=src, scale_x=1., scale_y=1.)
+    for x in (350, 1310):
+        assert np.all(canvas[903:938, x] == 0)
+        np.testing.assert_array_equal(canvas[950, x], cream)
+    assert np.all(canvas[1050, 791:824] == 0)
+    assert np.all(canvas[1050, 958:992] == 0)
+
+
 class TestDetectBorderProfile:
 
     def test_common_thick_black_frame_survives_content_layer_vote_split(self):

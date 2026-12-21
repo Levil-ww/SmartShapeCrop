@@ -256,7 +256,9 @@ def _is_structural_color_line(seg: _Seg, thickness_scale: float = 1.0) -> bool:
     return (seg.std < _LINE_STD_MAX
             and _ANCHOR_MIN_THICK <= seg.thickness <= _COLOR_LINE_MAX_THICK * thickness_scale
             and max(seg.color) - min(seg.color) >= _COLOR_LINE_SAT_MIN
-            and max(seg.color) >= _DARK_LINE_MAX_CHANNEL)
+            # 蔓生花的褐线 (168, 148, 123) 宽 36px，超过普通深色线的
+            # 32px 上限。彩色线只需排除外框锚点的暗色范围。
+            and max(seg.color) >= _ANCHOR_GRAY_MAX_CHANNEL)
 
 
 def _is_neutral_dark(c: tuple[int, int, int]) -> bool:
@@ -382,6 +384,16 @@ def _classify_profile(segs: list[_Seg], field_ref: tuple,
                 if line_seen >= 2:
                     cut_at = i
                     break
+        if (cut_at < 0 and len(collected) == 3
+                and _is_line_seg(collected[0], thickness_scale)
+                and _is_neutral_light(collected[1].color)
+                and _is_anchor_seg(collected[2])
+                and _is_neutral_dark(collected[2].color)
+                and collected[2].thickness < _THICK_BLACK_MIN
+                and collected[2].thickness < collected[1].thickness):
+            # 复古花丛的第二道黑框宽 33–35px，超过普通细线阈值。
+            # 仅保留浅色边距后的独立黑框，止于文字带之前。
+            cut_at = 2
         if cut_at >= 0:
             collected = collected[:cut_at + 1]
         else:
